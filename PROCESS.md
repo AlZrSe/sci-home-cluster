@@ -65,6 +65,7 @@ New features (and bug fixes / chores) must follow a branch-and-merge flow, never
 - **Branch**: SWE creates a dedicated feature branch `task/<issue-number>-<short-desc>` and implements + commits there. Direct commits/pushes to `main` for feature work are prohibited.
 - **Pull Request**: SWE opens a PR from the feature branch targeting `main`, including tests.
 - **Merge gate**: The branch is merged to `main` **only after** (a) all CI checks pass — the four required jobs `backend-gates`, `frontend-gates`, `compose-suite`, `e2e` — and (b) PM has performed final acceptance. A failing required check blocks the merge.
+- **Human approval to merge (MANDATORY)**: an agent must NOT merge a PR, close an issue, or push to a shared branch (`main` here, or `main` of the `frontend` submodule) unless the user explicitly asked for that action. "Finish the issue" / "заверши issue" / "open a PR" authorize opening a PR only. When checks are green and PM acceptance is done, report and wait for the user to merge. Note `Closes #N` in a PR body auto-closes the issue on merge.
 - **Post-merge**: After a successful merge, the orchestrator invokes the On-Call Engineer to verify `main` stays green.
 
 ## Where the code lives
