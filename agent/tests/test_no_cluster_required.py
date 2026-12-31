@@ -59,15 +59,24 @@ NETWORK_MODULES = {
 #: ``psutil`` and ``GPUtil`` arrived with hardware detection (issue #95, spec
 #: Q1): psutil for CPU and memory, GPUtil for GPUs behind a guarded import. Both
 #: are declared dependencies in ``pyproject.toml`` and neither can speak a
-#: protocol -- they read /proc, /sys and the NVML library. The allowlist stays
-#: pinned, so the next third-party import has to be argued for here rather than
+#: protocol -- they read /proc, /sys and the NVML library. ``pynvml`` arrived
+#: with metrics sampling (issue #188): it is optional and imported lazily, and
+#: can no more speak a protocol than the other two. The allowlist stays pinned,
+#: so the next third-party import has to be argued for here rather than
 #: arriving unnoticed.
-THIRD_PARTY_ALLOWED = {"pydantic", "pydantic_settings", "watchdog", "psutil", "GPUtil"}
+THIRD_PARTY_ALLOWED = {
+    "pydantic",
+    "pydantic_settings",
+    "watchdog",
+    "psutil",
+    "GPUtil",
+    "pynvml",
+}
 
 #: The subset of that which may be imported at **module scope**. ``psutil`` is a
 #: hard dependency that is always installed and does nothing at import;
-#: ``GPUtil`` is declared but not installed everywhere, so it stays behind the
-#: guarded lazy import in ``agent/hardware.py`` -- see
+#: ``GPUtil`` and ``pynvml`` are declared but not installed everywhere, so they
+#: stay behind guarded lazy imports -- see
 #: ``test_a_third_party_module_is_imported_at_module_scope_only_if_allowed``.
 THIRD_PARTY_AT_MODULE_SCOPE = {"pydantic", "pydantic_settings", "watchdog", "psutil"}
 
