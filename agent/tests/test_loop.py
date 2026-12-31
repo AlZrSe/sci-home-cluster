@@ -24,6 +24,7 @@ from agent.config import (
 from agent.loop import (
     EVENT_DRAIN_TASK,
     FOLDER_WATCH_TASK,
+    METRICS_TASK,
     NODE_SPEC_TASK,
     WATCHER_LIVENESS_TASK,
     Agent,
@@ -617,6 +618,7 @@ async def test_watcher_start_failure_is_not_fatal(syncthing_root: Path) -> None:
     # registration task (issue #95).
     assert agent.supervisor.task_names == [
         NODE_SPEC_TASK,
+        METRICS_TASK,
         FOLDER_WATCH_TASK,
     ], "no watcher means no liveness probe to fail"
     assert any(f.task_name == FOLDER_WATCH_TASK for f in agent.supervisor.failures)
@@ -647,14 +649,15 @@ async def test_all_tasks_are_registered_when_ready(
     agent = await make_agent(syncthing_root)
     running = asyncio.ensure_future(agent.run())
     assert await wait_for(
-        lambda: agent.supervisor is not None and len(agent.supervisor.task_names) == 4
+        lambda: agent.supervisor is not None and len(agent.supervisor.task_names) == 5
     )
     assert agent.supervisor is not None
-    # Four since #95: registration joined folder-watch, watcher-liveness and
-    # event-drain on the same seam, and the node file is what makes the node
-    # exist at all.
+    # Five since #95 and #188: registration and metrics sampling joined
+    # folder-watch, watcher-liveness and event-drain on the same seam, and the
+    # node file is what makes the node exist at all.
     assert set(agent.supervisor.task_names) == {
         NODE_SPEC_TASK,
+        METRICS_TASK,
         FOLDER_WATCH_TASK,
         WATCHER_LIVENESS_TASK,
         EVENT_DRAIN_TASK,

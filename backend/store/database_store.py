@@ -649,6 +649,25 @@ class DatabaseStore:
             self._seeded = True
 
     # Metrics operations
+    async def delete_metrics_before(self, cutoff: datetime) -> int:
+        """Delete GPU and CPU metric rows older than ``cutoff``.
+
+        Returns the total number of rows deleted. Rows exactly at ``cutoff``
+        are kept (only strictly older rows are removed).
+        """
+        await self._ensure_seeded()
+        async with get_session() as session:
+            gpu_result = await session.execute(
+                delete(GPUMetricModel).where(GPUMetricModel.timestamp < cutoff)
+            )
+            cpu_result = await session.execute(
+                delete(CPUMetricModel).where(CPUMetricModel.timestamp < cutoff)
+            )
+            await session.commit()
+            return int(getattr(gpu_result, "rowcount", 0) or 0) + int(
+                getattr(cpu_result, "rowcount", 0) or 0
+            )
+
     async def get_job_metrics(self, job_id: str) -> Optional[JobMetrics]:
         """
         Get the stored metrics for a job.

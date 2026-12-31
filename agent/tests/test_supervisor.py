@@ -166,9 +166,9 @@ async def test_liveness_task_is_the_only_critical_one(tmp_path: Path) -> None:
     try:
         await wait_until(
             lambda: (
-                agent.supervisor is not None and len(agent.supervisor.task_names) == 4
+                agent.supervisor is not None and len(agent.supervisor.task_names) == 5
             ),
-            "the agent never registered all four tasks",
+            "the agent never registered all five tasks",
         )
         assert agent.supervisor is not None
         specs = dict(agent.supervisor._specs)
@@ -187,7 +187,7 @@ async def test_liveness_task_is_the_only_critical_one(tmp_path: Path) -> None:
         "a node that fails to register must cost a heartbeat, not the process "
         "(issue #95 AC-10)"
     )
-    for name in (FOLDER_WATCH_TASK, EVENT_DRAIN_TASK):
+    for name in (FOLDER_WATCH_TASK, EVENT_DRAIN_TASK, "metrics-sampling"):
         assert specs[name].critical is False, f"{name} must stay non-critical"
 
 

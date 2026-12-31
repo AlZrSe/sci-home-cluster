@@ -12,7 +12,7 @@ from pathlib import Path
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from typing import Dict, Optional, Set, Any
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from watchdog.observers import Observer as ObserverType
 from watchdog.events import FileSystemEventHandler
 
@@ -31,6 +31,41 @@ from shared.file_ops import read_yaml
 from backend.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+#: Metric rows older than this are deleted by the backend retention task
+#: (spec #102 §5.8 / issue #188 AC-12).
+METRICS_RETENTION_DAYS = 7
+
+#: How often the retention task runs after the startup purge (daily).
+METRICS_RETENTION_INTERVAL_SECONDS = 24 * 60 * 60
+
+
+def _naive_timestamp(value: datetime) -> datetime:
+    """Match the naive UTC convention used by the metric tables."""
+    if value.tzinfo is not None:
+        return value.replace(tzinfo=None)
+    return value
+
+
+def clamp_gpu_metric(metric: Any) -> Any:
+    """Clamp a GPU sample into the ranges the schema and dashboard expect."""
+    metric.utilization_percent = max(0, min(100, int(metric.utilization_percent)))
+    metric.temperature_c = max(-50, min(150, int(metric.temperature_c)))
+    metric.memory_total_mb = max(0, int(metric.memory_total_mb))
+    metric.memory_used_mb = max(
+        0, min(metric.memory_total_mb, int(metric.memory_used_mb))
+    )
+    return metric
+
+
+def clamp_cpu_metric(metric: Any) -> Any:
+    """Clamp a CPU sample into the ranges the schema and dashboard expect."""
+    metric.cpu_percent = max(0, min(100, int(metric.cpu_percent)))
+    metric.memory_percent = max(0, min(100, int(metric.memory_percent)))
+    metric.temperature_c = max(
+        -50, min(150, int(getattr(metric, "temperature_c", 0) or 0))
+    )
+    return metric
 
 
 class SyncthingEventHandler(FileSystemEventHandler):
@@ -230,6 +265,7 @@ class SyncthingService:
         self._scan_task: Optional[asyncio.Task] = None
         self._heartbeat_check_task: Optional[asyncio.Task] = None
         self._rescan_task: Optional[asyncio.Task] = None
+        self._retention_task: Optional[asyncio.Task] = None
         self._rescan_interval_seconds: int = 60  # Configurable via settings
         self._processed_files: Set[str] = set()
         self._command_log: Dict[str, Dict[str, Dict[str, Any]]] = {}
@@ -266,6 +302,13 @@ class SyncthingService:
         # Start periodic rescan task (issue #178)
         self._rescan_interval_seconds = settings.SYNCTHING_RESCAN_INTERVAL_SECONDS
         self._rescan_task = asyncio.create_task(self._periodic_rescan())
+
+        # Metric retention: purge once on start-up, then daily (issue #188 AC-12).
+        try:
+            await self._purge_old_metrics()
+        except Exception as e:
+            logger.error(f"Error during startup metrics retention: {e}")
+        self._retention_task = asyncio.create_task(self._metrics_retention_loop())
 
         try:
             from backend.core.metrics import set_syncthing_available
@@ -309,6 +352,14 @@ class SyncthingService:
             self._rescan_task.cancel()
             try:
                 await self._rescan_task
+            except asyncio.CancelledError:
+                pass
+
+        # Cancel metrics retention task (issue #188)
+        if self._retention_task:
+            self._retention_task.cancel()
+            try:
+                await self._retention_task
             except asyncio.CancelledError:
                 pass
 
@@ -357,13 +408,17 @@ class SyncthingService:
                                     None, job_dir.name, str(yaml_file)
                                 )
 
-        # Scan nodes
+        # Scan nodes. Node registration files are processed before the
+        # per-node metrics directories so a pre-existing segment is not
+        # rejected as "unknown node" merely because the directory entry was
+        # enumerated first (issue #188).
         if nodes_dir.exists():
             for entry in nodes_dir.iterdir():
                 if entry.is_file() and entry.suffix.lower() == ".yaml":
                     node_id = entry.stem
                     await self._process_node_file(node_id, str(entry))
-                elif entry.is_dir():
+            for entry in nodes_dir.iterdir():
+                if entry.is_dir():
                     node_id = entry.name
                     metrics_dir = entry / "metrics"
                     if metrics_dir.exists() and metrics_dir.is_dir():
@@ -610,8 +665,13 @@ class SyncthingService:
             logger.error("Error processing log segment %s: %s", file_path, e)
 
     async def _process_metrics_file(self, node_id, job_id, file_path):  # noqa: C901
-        """Ingest a metric segment file."""
+        """Ingest a metric segment file (idempotent, clamped)."""
         try:
+            # Idempotency guard: a re-delivered/re-scanned already-processed
+            # path is a no-op. Durable idempotency (across restarts/scan
+            # resets) is checked against the stored rows below.
+            if file_path in self._processed_files:
+                return
             segment = read_yaml(str(Path(file_path)), MetricSegment)
             # validate segment_id == filename stem
             if segment.segment_id != Path(file_path).stem:
@@ -659,18 +719,6 @@ class SyncthingService:
             else:
                 db_key = node_metrics_job_id(target_node_id)
 
-            # clamping helpers
-            def clamp_gpu(m):
-                m.utilization_percent = max(0, min(100, m.utilization_percent))
-                m.temperature_c = max(-50, min(150, m.temperature_c))
-                m.memory_used_mb = max(0, min(m.memory_total_mb, m.memory_used_mb))
-                return m
-
-            def clamp_cpu(m):
-                m.cpu_percent = max(0, min(100, m.cpu_percent))
-                m.memory_percent = max(0, min(100, m.memory_percent))
-                return m
-
             # memory coherence check (warning only)
             try:
                 node_spec = await store.get_node(target_node_id)
@@ -683,8 +731,16 @@ class SyncthingService:
             except Exception:
                 pass
             async with get_session() as session:
+                if await self._metrics_segment_already_ingested(
+                    session, db_key, segment
+                ):
+                    self._processed_files.add(file_path)
+                    logger.debug(
+                        "metric segment %s already ingested; skipping", file_path
+                    )
+                    return
                 for m in segment.gpu_metrics:
-                    cm = clamp_gpu(m)
+                    cm = clamp_gpu_metric(m)
                     # memory coherence warning
                     try:
                         if node_spec is not None and getattr(node_spec, "gpus", None):
@@ -725,7 +781,7 @@ class SyncthingService:
                         )
                     )
                 for m in segment.cpu_metrics:
-                    cm = clamp_cpu(m)
+                    cm = clamp_cpu_metric(m)
                     session.add(
                         CPUMetricModel(
                             job_id=db_key,
@@ -752,6 +808,77 @@ class SyncthingService:
             logger.error("Error processing metric segment %s: %s", file_path, e)
             # leave unprocessed for retry
             self._processed_files.discard(file_path)
+
+    async def _metrics_segment_already_ingested(
+        self, session, db_key: str, segment: MetricSegment
+    ) -> bool:
+        """Durable idempotency check: have this segment's rows been written?
+
+        ``_processed_files`` is in-memory and reset by periodic scans, so a
+        restart or re-scan could otherwise duplicate rows. The segment is
+        identified by its first sample timestamp (plus GPU index) for the
+        target series.
+        """
+        if segment.gpu_metrics:
+            first_gpu = segment.gpu_metrics[0]
+            result = await session.execute(
+                select(GPUMetricModel.id)
+                .where(
+                    GPUMetricModel.job_id == db_key,
+                    GPUMetricModel.timestamp == _naive_timestamp(first_gpu.timestamp),
+                    GPUMetricModel.gpu_index == first_gpu.gpu_index,
+                    GPUMetricModel.origin == "real",
+                )
+                .limit(1)
+            )
+            if result.first() is not None:
+                return True
+        if segment.cpu_metrics:
+            first_cpu = segment.cpu_metrics[0]
+            result = await session.execute(
+                select(CPUMetricModel.id)
+                .where(
+                    CPUMetricModel.job_id == db_key,
+                    CPUMetricModel.timestamp == _naive_timestamp(first_cpu.timestamp),
+                    CPUMetricModel.origin == "real",
+                )
+                .limit(1)
+            )
+            if result.first() is not None:
+                return True
+        return False
+
+    async def _purge_old_metrics(self, *, now: Optional[datetime] = None) -> int:
+        """Delete metric rows older than the retention window."""
+        if now is None:
+            now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(days=METRICS_RETENTION_DAYS)
+        cutoff_naive = _naive_timestamp(cutoff)
+        store = get_store()
+        deleted = await store.delete_metrics_before(cutoff_naive)
+        if deleted:
+            logger.info(
+                "Deleted %d metric row(s) older than %s",
+                deleted,
+                cutoff_naive.isoformat(),
+            )
+        return deleted
+
+    async def _metrics_retention_loop(self):
+        """Run the metric retention purge daily (startup purge is separate)."""
+        try:
+            while self._running:
+                await asyncio.sleep(METRICS_RETENTION_INTERVAL_SECONDS)
+                if not self._running:
+                    break
+                try:
+                    await self._purge_old_metrics()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error(f"Error in metrics retention: {e}")
+        except asyncio.CancelledError:
+            raise
 
     async def _handle_job_deleted(self, job_id: str):
         """Handle job file deletion."""

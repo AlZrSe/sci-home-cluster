@@ -17,6 +17,7 @@ import os
 import random
 import signal
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final, Optional
 
@@ -31,6 +32,13 @@ from agent.config import (
 )
 from agent.executor import execute_job
 from agent.hardware import collect_node_spec, write_node_spec
+from agent.metrics import (
+    PRUNE_INTERVAL_SECONDS,
+    RETENTION_DAYS,
+    MetricsAccumulator,
+    prune_old_segments,
+    sample_interval_seconds,
+)
 from agent.paths import AgentPaths, resolve_paths
 from agent.supervisor import TaskSupervisor, SupervisorTask
 from agent.watcher import FolderWatcher
@@ -43,6 +51,10 @@ FOLDER_WATCH_TASK: Final[str] = "folder-watch"
 WATCHER_LIVENESS_TASK: Final[str] = "watcher-liveness"
 EVENT_DRAIN_TASK: Final[str] = "event-drain"
 NODE_SPEC_TASK: Final[str] = "node-registration"
+METRICS_TASK: Final[str] = "metrics-sampling"
+#: Supervisor tick for the metrics task. The actual cadence (10 s busy / 60 s
+#: idle) is enforced inside ``_metrics_tick`` from the shared constants.
+METRICS_TICK_INTERVAL_S: Final[float] = 1.0
 
 
 class Agent:
@@ -82,6 +94,14 @@ class Agent:
         # so the stop path was unreachable on every platform (issue #125 §2).
         self._job_stop: Optional[asyncio.Event] = None
         self._job_stop_reason: Optional[str] = None
+        # Metrics sampler (issue #188): accumulates samples and flushes a
+        # segment per 5-minute window, on target change, and on shutdown.
+        self._metrics = MetricsAccumulator(
+            paths=self._paths,
+            node_id=settings.NODE_ID,
+        )
+        self._last_metrics_sample_mono: Optional[float] = None
+        self._last_prune_mono: Optional[float] = None
 
     @property
     def paths(self) -> AgentPaths:
@@ -120,6 +140,7 @@ class Agent:
             # into the directory that just became writable. Registering before
             # the folder exists would write nothing useful (issue #95).
             self._register_node_spec_task()
+            self._register_metrics_task()
         # Start the watcher before registering tasks that probe it. A liveness
         # task registered against a watcher that has not started yet reports a
         # false "dead watcher" and takes the agent down for a condition it can
@@ -208,6 +229,77 @@ class Agent:
                 interval_s=0.1,  # Actual cadence managed by _registration_tick
             )
         )
+
+    def _register_metrics_task(self) -> None:
+        """Register the periodic metrics sampling task (issue #188)."""
+        assert self._supervisor is not None
+        if METRICS_TASK in self._supervisor.task_names:
+            return
+        self._supervisor.add_task(
+            SupervisorTask(
+                name=METRICS_TASK,
+                coro_factory=self._metrics_tick,
+                interval_s=METRICS_TICK_INTERVAL_S,
+            )
+        )
+
+    async def _metrics_tick(self, stop_event: asyncio.Event) -> None:
+        """One metrics tick: sample when due, prune on the retention cadence.
+
+        Busy/idle cadence comes from ``sample_interval_seconds`` so the loop
+        honours ``SAMPLE_INTERVAL_BUSY``/``SAMPLE_INTERVAL_IDLE`` rather than
+        hardcoded literals. The task stays non-critical: losing a metrics
+        sample must never take the agent down.
+        """
+        now_mono = time.monotonic()
+        busy = self._current_job_id is not None
+        interval = sample_interval_seconds(busy=busy)
+        if (
+            self._last_metrics_sample_mono is not None
+            and now_mono - self._last_metrics_sample_mono < interval
+        ):
+            return
+        self._last_metrics_sample_mono = now_mono
+        now = datetime.now(timezone.utc)
+        try:
+            node_spec = collect_node_spec(self._settings.NODE_ID)
+            written = self._metrics.sample(
+                now=now,
+                gpus=node_spec.gpus,
+                job_id=self._current_job_id,
+            )
+            if written is not None and self._watcher is not None:
+                self._watcher.ledger.record(written)
+        except OSError as exc:
+            logger.warning(
+                "could not write a metric segment (%s); the next tick retries", exc
+            )
+
+        if (
+            self._last_prune_mono is None
+            or now_mono - self._last_prune_mono >= PRUNE_INTERVAL_SECONDS
+        ):
+            self._last_prune_mono = now_mono
+            try:
+                deleted = prune_old_segments(
+                    self._paths,
+                    retention_days=RETENTION_DAYS,
+                    now=now,
+                )
+                if deleted:
+                    logger.info("pruned %d old metric segment(s)", deleted)
+            except OSError as exc:
+                logger.warning("could not prune old metric segments: %s", exc)
+
+    def _flush_metrics(self) -> None:
+        """Flush any accumulated samples to a segment (clean shutdown)."""
+        try:
+            written = self._metrics.flush(now=datetime.now(timezone.utc))
+        except Exception:
+            logger.warning("could not flush pending metrics on shutdown", exc_info=True)
+            return
+        if written is not None and self._watcher is not None:
+            self._watcher.ledger.record(written)
 
     async def _registration_tick(self, stop_event: asyncio.Event) -> None:
         """One registration tick: probe this machine, rewrite the node file.
@@ -317,6 +409,13 @@ class Agent:
                 name=EVENT_DRAIN_TASK,
                 coro_factory=lambda _stop: self._drain_events(),
                 interval_s=EVENT_DRAIN_INTERVAL_S,
+            )
+        )
+        self._supervisor.spawn(
+            SupervisorTask(
+                name=METRICS_TASK,
+                coro_factory=self._metrics_tick,
+                interval_s=METRICS_TICK_INTERVAL_S,
             )
         )
 
@@ -789,6 +888,10 @@ class Agent:
                 logger.warning("execution task did not complete within grace period")
 
         await self._hand_back_in_flight_job()
+
+        # Clean shutdown: flush any samples still inside the accumulation
+        # window so no completed window of data is lost (issue #188 AC-6).
+        self._flush_metrics()
 
         if self._watcher is not None:
             self._watcher.stop()
